@@ -20,8 +20,34 @@
     [ a lv2:InputPort, lv2:AudioPort ; lv2:index 1 ; lv2:symbol "in_r" ; lv2:name "In R" ] ,
     [ a lv2:OutputPort, lv2:AudioPort ; lv2:index 2 ; lv2:symbol "out_l" ; lv2:name "Out L" ] ,
     [ a lv2:OutputPort, lv2:AudioPort ; lv2:index 3 ; lv2:symbol "out_r" ; lv2:name "Out R" ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 4 ; lv2:symbol "resample_freq" ; lv2:name "Resample Freq" ; lv2:default 12000.00 ; lv2:minimum 200.00 ; lv2:maximum 22050.00 ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 5 ; lv2:symbol "tape_saturation" ; lv2:name "Tape Saturation" ; lv2:default 0.25 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 6 ; lv2:symbol "noise" ; lv2:name "Noise" ; lv2:default 0.10 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 7 ; lv2:symbol "movement" ; lv2:name "Movement" ; lv2:default 0.20 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
-    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 8 ; lv2:symbol "chorus" ; lv2:name "Chorus" ; lv2:default 0.15 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] .
+
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 4 ; lv2:symbol "resample_freq" ; lv2:name "Resample Freq" ; lv2:default 44100.00 ; lv2:minimum 44.00 ; lv2:maximum 44100.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 5 ; lv2:symbol "filter_mode" ; lv2:name "Filter Mode" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 2 ; lv2:minimum 0 ; lv2:maximum 2 ;
+      lv2:scalePoint [ rdfs:label "PRE" ; rdf:value 0 ] ,
+                     [ rdfs:label "POST" ; rdf:value 1 ] ,
+                     [ rdfs:label "BOTH" ; rdf:value 2 ] ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 6 ; lv2:symbol "sat_enabled" ; lv2:name "Saturation Enabled" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 7 ; lv2:symbol "sat_amount" ; lv2:name "Saturation Amount" ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 8 ; lv2:symbol "sat_mode" ; lv2:name "Saturation Mode" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ;
+      lv2:scalePoint [ rdfs:label "TUBE" ; rdf:value 0 ] ,
+                     [ rdfs:label "DRIVE" ; rdf:value 1 ] ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 9 ; lv2:symbol "tape_type" ; lv2:name "Tape Type" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 3 ;
+      lv2:scalePoint [ rdfs:label "Reel To Reel 1" ; rdf:value 0 ] ,
+                     [ rdfs:label "Reel To Reel 2" ; rdf:value 1 ] ,
+                     [ rdfs:label "Cassette" ; rdf:value 2 ] ,
+                     [ rdfs:label "Vintage" ; rdf:value 3 ] ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 10 ; lv2:symbol "tape_enabled" ; lv2:name "Tape Type Enabled" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 1 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 11 ; lv2:symbol "noise_level" ; lv2:name "Noise Level" ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 12 ; lv2:symbol "noise_position" ; lv2:name "Noise Position" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ;
+      lv2:scalePoint [ rdfs:label "PRE" ; rdf:value 0 ] ,
+                     [ rdfs:label "POST" ; rdf:value 1 ] ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 13 ; lv2:symbol "mov_enabled" ; lv2:name "Movement Enabled" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 14 ; lv2:symbol "mov_amount" ; lv2:name "Movement Amount" ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 15 ; lv2:symbol "mov_mode" ; lv2:name "Movement Mode" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 1 ; lv2:minimum 0 ; lv2:maximum 1 ;
+      lv2:scalePoint [ rdfs:label "RANDOM" ; rdf:value 0 ] ,
+                     [ rdfs:label "WOW FLUTTER" ; rdf:value 1 ] ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 16 ; lv2:symbol "chorus_enabled" ; lv2:name "Chorus Enabled" ; lv2:portProperty lv2:integer, lv2:toggled ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 17 ; lv2:symbol "chorus_amount" ; lv2:name "Chorus Amount" ; lv2:default 0.00 ; lv2:minimum 0.00 ; lv2:maximum 1.00 ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:index 18 ; lv2:symbol "chorus_mode" ; lv2:name "Chorus Mode" ; lv2:portProperty lv2:integer, lv2:enumeration ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ;
+      lv2:scalePoint [ rdfs:label "SLOW" ; rdf:value 0 ] ,
+                     [ rdfs:label "FAST" ; rdf:value 1 ] ] .

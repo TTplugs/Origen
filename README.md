@@ -1,14 +1,14 @@
-> **WIP:** Origen is an early S2400-focused LV2 vintage/lofi effect prototype inspired by the provided Cymatics Origin DSP document.
+> **WIP:** Origen is a S2400-focused LV2 lofi effect prototype updated from the new `cymatics_origin_dsp.md` specification.
 
 # Origen for S2400
 
-Origen is a stereo LV2 effect that follows the documented signal chain:
+This implementation follows the new DSP document architecture:
 
-1. Noise injection (pink-ish) before resampling
-2. Resampler with anti-alias/reconstruction filtering
-3. Tape saturation after resample
-4. Movement (wow/flutter + random blend) via variable delay
-5. Juno-style chorus stage
+1. Optional `Noise` injection (`PRE` or `POST`)
+2. Resampler with `filter_mode` (`PRE`, `POST`, `BOTH`)
+3. Tape saturation stage with enable/mode/tape-type controls
+4. Movement stage with `RANDOM` / `WOW_FLUTTER`
+5. Juno-style chorus with `SLOW` / `FAST`
 
 ## Scope
 
@@ -16,7 +16,7 @@ Origen is a stereo LV2 effect that follows the documented signal chain:
 - Stereo audio input + stereo audio output
 - No GUI
 - ARM64-first target
-- 5 controls (`index 4..8`)
+- 15 control ports (`index 4..18`)
 
 ## Build on Ubuntu ARM64
 
@@ -55,16 +55,24 @@ scp -r Origen.lv2 root@[IP]:'/mnt/user/Musica/Desarrollo LV2/'
 - `1` `in_r`
 - `2` `out_l`
 - `3` `out_r`
-- `4` `resample_freq` (200..22050 Hz)
-- `5` `tape_saturation` (0..1)
-- `6` `noise` (0..1)
-- `7` `movement` (0..1)
-- `8` `chorus` (0..1)
+- `4` `resample_freq`
+- `5` `filter_mode` (`PRE`, `POST`, `BOTH`)
+- `6` `sat_enabled`
+- `7` `sat_amount`
+- `8` `sat_mode` (`TUBE`, `DRIVE`)
+- `9` `tape_type`
+- `10` `tape_enabled`
+- `11` `noise_level`
+- `12` `noise_position` (`PRE`, `POST`)
+- `13` `mov_enabled`
+- `14` `mov_amount`
+- `15` `mov_mode` (`RANDOM`, `WOW_FLUTTER`)
+- `16` `chorus_enabled`
+- `17` `chorus_amount`
+- `18` `chorus_mode` (`SLOW`, `FAST`)
 
-## Notes on Control Behavior
+## Notes
 
-- `resample_freq`: sets target anti-alias/reconstruction cutoff and decimation factor.
-- `tape_saturation`: asymmetric soft saturation with simple magnetic-memory behavior.
-- `noise`: pink noise with slow amplitude drift.
-- `movement`: blends fixed wow/flutter and random wobble at higher settings.
-- `chorus`: single-knob Juno-like slow/fast behavior with quadrature modulation.
+- Movement and chorus buffers keep running internally even when toggled off to reduce click/pop when re-enabled.
+- `filter_mode` controls activation of pre/downsample anti-alias filtering and/or post/upsample reconstruction filtering.
+- Saturation section supports type presets through `tape_type` and can be globally bypassed with `sat_enabled`.
