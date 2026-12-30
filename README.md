@@ -1,78 +1,21 @@
-> **WIP:** Origen is a S2400-focused LV2 lofi effect prototype updated from the new `cymatics_origin_dsp.md` specification.
+# Origen · LV2 para S2400
 
-# Origen for S2400
+Reducción de frecuencia de muestreo con reloj fraccionario e interpolación en el instante de captura.
 
-This implementation follows the new DSP document architecture:
+[Panel y prueba de escucha](docs/Origen.md) · [Mediciones R1](docs/Origen-resultados.txt)
 
-1. Optional `Noise` injection (`PRE` or `POST`)
-2. Resampler with `filter_mode` (`PRE`, `POST`, `BOTH`)
-3. Tape saturation stage with enable/mode/tape-type controls
-4. Movement stage with `RANDOM` / `WOW_FLUTTER`
-5. Juno-style chorus with `SLOW` / `FAST`
+## Compilación e instalación
 
-## Scope
+En Linux ARM64 con GNU Make, GCC, G++, pkg-config y las cabeceras de desarrollo LV2, ejecuta desde una copia limpia del repositorio
 
-- LV2 effect plugin (`lv2:FilterPlugin`)
-- Stereo audio input + stereo audio output
-- No GUI
-- ARM64-first target
-- 15 control ports (`index 4..18`)
-
-## Build on Ubuntu ARM64
-
-```bash
-cd /Origen
-make clean
-make
-make check
+```sh
+make -j1 all
 ```
 
-## Bundle
+Las carpetas `.lv2` se encuentran en la raíz del proyecto. Copia al directorio de plugins de la tarjeta la carpeta de cada plugin que quieras probar con su biblioteca `.so`, `manifest.ttl` y el otro archivo `.ttl`. Guarda la versión anterior fuera de la ruta de búsqueda para evitar duplicar la URI. Vuelve a escanear los plugins y empieza con el volumen bajo.
 
-```text
-Origen.lv2
-```
+## Comprobaciones
 
-## Expected checks
+Los binarios ARM64 de R1 se probaron en QEMU a 44,1 y 48 kHz. Las guías recogen los ajustes de escucha y las mediciones. Queda por comprobar el panel, el sonido y el consumo de CPU en la S2400 física.
 
-```bash
-file Origen.lv2/Origen.so
-readelf -d Origen.lv2/Origen.so | grep NEEDED
-strings -a Origen.lv2/Origen.so | grep -E 'GLIBC_|GLIBCXX_|GCC_' | sort -V | uniq
-nm -D Origen.lv2/Origen.so | grep lv2_descriptor
-```
-
-## Copy to Plugin Folder
-
-```bash
-ssh root@[IP] 'rm -rf "/mnt/user/Musica/Desarrollo LV2/Origen.lv2"'
-scp -r Origen.lv2 root@[IP]:'/mnt/user/Musica/Desarrollo LV2/'
-```
-
-## Port Order
-
-- `0` `in_l`
-- `1` `in_r`
-- `2` `out_l`
-- `3` `out_r`
-- `4` `resample_freq`
-- `5` `filter_mode` (`PRE`, `POST`, `BOTH`)
-- `6` `sat_enabled`
-- `7` `sat_amount`
-- `8` `sat_mode` (`TUBE`, `DRIVE`)
-- `9` `tape_type`
-- `10` `tape_enabled`
-- `11` `noise_level`
-- `12` `noise_position` (`PRE`, `POST`)
-- `13` `mov_enabled`
-- `14` `mov_amount`
-- `15` `mov_mode` (`RANDOM`, `WOW_FLUTTER`)
-- `16` `chorus_enabled`
-- `17` `chorus_amount`
-- `18` `chorus_mode` (`SLOW`, `FAST`)
-
-## Notes
-
-- Movement and chorus buffers keep running internally even when toggled off to reduce click/pop when re-enabled.
-- `filter_mode` controls activation of pre/downsample anti-alias filtering and/or post/upsample reconstruction filtering.
-- Saturation section supports type presets through `tape_type` and can be globally bypassed with `sat_enabled`.
+[README de la versión anterior](https://github.com/TTplugs/Origen/blob/a71d8f2e25efbde2ac1380a846750981cec63e81/README.md)
