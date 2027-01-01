@@ -4,6 +4,14 @@ Lo-fi sample rate reduction with a fractional clock and interpolation at each ca
 
 [Panel and listening guide](docs/Origen.md) · [R1 measurements](docs/Origen-resultados.txt)
 
+## S2400 CPU1
+
+**[Download Origen for ARM64](https://github.com/TTplugs/Origen/releases/download/s2400-cpu1/Origen-S2400-CPU1-ARM64.zip)**
+
+The two 64-tap filters use ARM NEON to process groups of samples in the original tap order. Both channels share saturation settings and the chorus retains its state when disabled.
+
+The ARM64 builds matched the previous release bit for bit in the audio tests at 44.1 and 48 kHz under QEMU. Actual CPU savings depend on the project and have not been measured on the S2400 DSP card.
+
 ## Build and install
 
 On ARM64 Linux, install GNU Make, GCC, G++, pkg-config and the LV2 development headers. Run the following command from a clean checkout.

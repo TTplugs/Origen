@@ -1,4 +1,7 @@
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +139,17 @@ static_assert(kChorusBufSize >= 5760u+3u, "chorus history");
 static constexpr uint32_t kIntervals = 4*kFirLen;
 static constexpr uint32_t kChorusBufMask = kChorusBufSize - 1u;
 
+// Mirrored history keeps all taps contiguous, newest first. Each SIMD
+// lane follows one channel in R1 order, without horizontal reductions.
+// Four NEON accumulators, each holding two stereo frames. The extra
+// history preserves all 64 taps for the earliest frame of a batch.
+static constexpr uint32_t kBatch = 8;
+static constexpr uint32_t kHistory = kFirLen + kBatch - 1;
+struct StereoFir {
+  float history[4*kHistory];
+  uint32_t pos;
+};
+
 struct Plugin {
   float sr;
   const float* in_l;
@@ -156,14 +170,7 @@ struct Plugin {
   // Resampler coefficients and states.
   float aa_coeff[kFirLen];
   float bank[kIntervals+1][kFirLen];
-  float aa_state_l[kFirLen];
-  float aa_state_r[kFirLen];
-  float rec_state_l[kFirLen];
-  float rec_state_r[kFirLen];
-  uint32_t aa_pos_l;
-  uint32_t aa_pos_r;
-  uint32_t rec_pos_l;
-  uint32_t rec_pos_r;
+  StereoFir aa, rec;
   float resample_fc_last;
   double clock_hz, phase;
   uint32_t filter_tick;
@@ -313,16 +320,44 @@ static void design_kaiser_lowpass(float* coeffs, uint32_t len, float fc_norm, fl
   }
 }
 
-static float fir_tick(float* state, uint32_t* pos, const float* coeffs, uint32_t len, float x) {
-  state[*pos] = x;
-  float acc = 0.0f;
-  uint32_t idx = *pos;
-  for (uint32_t k = 0; k < len; ++k) {
-    acc += coeffs[k] * state[idx];
-    idx = (idx == 0u) ? len - 1u : idx - 1u;
+static inline void fir_batch(StereoFir& f, const float* coeff, float* frames, uint32_t count) {
+  for (uint32_t i=0; i<count; ++i) {
+    f.pos = f.pos ? f.pos-1 : kHistory-1;
+    float* h = f.history + 2*f.pos;
+    h[0] = h[2*kHistory] = frames[2*i];
+    h[1] = h[2*kHistory+1] = frames[2*i+1];
   }
-  *pos = (*pos + 1u < len) ? *pos + 1u : 0u;
-  return finite_or(acc, 0.0f);
+  const float* h = f.history + 2*f.pos;
+#if defined(__aarch64__)
+  if (count == kBatch) {
+    float32x4_t a = vdupq_n_f32(0.f), b = a, c = a, d = a;
+    for (uint32_t j=0; j<kFirLen; ++j) {
+      const float* x = h + 2*j;
+      const float gain = coeff[j];
+      a = vfmaq_n_f32(a, vld1q_f32(x), gain);
+      b = vfmaq_n_f32(b, vld1q_f32(x+4), gain);
+      c = vfmaq_n_f32(c, vld1q_f32(x+8), gain);
+      d = vfmaq_n_f32(d, vld1q_f32(x+12), gain);
+    }
+    // History runs backwards. Swap stereo pairs, never left and right.
+    vst1q_f32(frames,    vextq_f32(d,d,2));
+    vst1q_f32(frames+4,  vextq_f32(c,c,2));
+    vst1q_f32(frames+8,  vextq_f32(b,b,2));
+    vst1q_f32(frames+12, vextq_f32(a,a,2));
+    for (unsigned i=0; i<2*kBatch; ++i) frames[i]=finite_or(frames[i],0.f);
+    return;
+  }
+#endif
+  for (uint32_t i=0; i<count; ++i) {
+    const float* x = h + 2*(count-i-1);
+    float a=0, b=0;
+    for (uint32_t j=0; j<kFirLen; ++j) {
+      a += coeff[j]*x[2*j];
+      b += coeff[j]*x[2*j+1];
+    }
+    frames[2*i]=finite_or(a,0.f);
+    frames[2*i+1]=finite_or(b,0.f);
+  }
 }
 
 static float pink_tick(float* b, float white) {
@@ -375,30 +410,42 @@ static void update_resampler(Plugin* p, float hz) {
   p->resample_fc_last=fc;
 }
 
-static float saturate_tube(float x, float amt, const TapePreset* tp, float* pre_state, float* deemph_state, float sr) {
+// Keep the intermediate rounding used by the R1 ARM64 binary.
+static inline float rounded_product(float x) {
+#if defined(__GNUC__) && __GNUC__ >= 12 && !defined(__clang__)
+    return __builtin_assoc_barrier(x);
+#else
+    volatile float value = x;
+    return value;
+#endif
+}
+
+struct SatSettings {
+  float drive, bias, offset, norm, gain, shelf;
+};
+
+static float saturate_tube(float x, const SatSettings& st, const TapePreset* tp, float* pre_state, float* deemph_state) {
   const float alpha = clamp(tp->pre_alpha, 0.0f, 0.9999f);
   *pre_state = alpha * (*pre_state) + (1.0f - alpha) * x;
 
-  const float drive = 1.0f + amt * 8.0f * tp->drive_mul;
-  const float bias = tp->bias * (0.4f + amt * 0.6f);
-  const float raw = tanhf((*pre_state + bias) * drive) - tanhf(bias * drive);
-  float y = raw / finite_or(tanhf(drive), 1.0f);
+  const float raw = tanhf((*pre_state + st.bias) * st.drive) - st.offset;
+  float y = raw / st.norm;
 
   // De-emphasis style high shelf approximation: lowpass split + HF gain.
-  const float a = clamp(1.0f - expf(-2.0f * kPi * tp->hf_fc / sr), 0.00001f, 0.99f);
+  const float a = st.shelf;
   *deemph_state += (y - *deemph_state) * a;
   const float low = *deemph_state;
   const float high = y - low;
-  const float hg = db_to_gain(tp->hf_gain_db * (0.6f + 0.4f * amt));
-  y = low + high * hg;
+  const float hg = st.gain;
+  y = low + rounded_product(high * hg);
   return finite_or(y, 0.0f);
 }
 
-static float saturate_drive(float x, float amt, const TapePreset* tp, float* pre_state, float* deemph_state, float sr) {
+static float saturate_drive(float x, const SatSettings& st, const TapePreset* tp, float* pre_state, float* deemph_state) {
   const float alpha = clamp(tp->pre_alpha + 0.04f, 0.0f, 0.9999f);
   *pre_state = alpha * (*pre_state) + (1.0f - alpha) * x;
 
-  float y = *pre_state * (1.0f + amt * 10.0f * tp->drive_mul);
+  float y = *pre_state * st.drive;
   const float abs_y = fabsf(y);
   if (abs_y > 0.7f) {
     const float s = (y >= 0.0f) ? 1.0f : -1.0f;
@@ -408,12 +455,12 @@ static float saturate_drive(float x, float amt, const TapePreset* tp, float* pre
   y = clamp(y, -1.0f, 1.0f);
   y = soft_clip(y);
 
-  const float a = clamp(1.0f - expf(-2.0f * kPi * tp->hf_fc / sr), 0.00001f, 0.99f);
+  const float a = st.shelf;
   *deemph_state += (y - *deemph_state) * a;
   const float low = *deemph_state;
   const float high = y - low;
-  const float hg = db_to_gain(tp->hf_gain_db * (0.8f + 0.2f * amt));
-  y = low + high * hg;
+  const float hg = st.gain;
+  y = low + rounded_product(high * hg);
   return finite_or(y, 0.0f);
 }
 
@@ -452,14 +499,10 @@ static void reset_dsp_state(Plugin* p) {
   p->previous_l=p->previous_r=0;
   p->held_l = 0.0f;
   p->held_r = 0.0f;
-  p->aa_pos_l = p->aa_pos_r = 0u;
-  p->rec_pos_l = p->rec_pos_r = 0u;
+  p->aa = {};
+  p->rec = {};
   memset(p->aa_coeff, 0, sizeof(p->aa_coeff));
 
-  memset(p->aa_state_l, 0, sizeof(p->aa_state_l));
-  memset(p->aa_state_r, 0, sizeof(p->aa_state_r));
-  memset(p->rec_state_l, 0, sizeof(p->rec_state_l));
-  memset(p->rec_state_r, 0, sizeof(p->rec_state_r));
 
   p->sat_pre_l = 0.0f;
   p->sat_pre_r = 0.0f;
@@ -574,183 +617,209 @@ static void run(LV2_Handle instance, uint32_t nframes) {
   const double target_hz=fmin(sr,round(100.*clamp(knob ? finite_or(*knob,44100.f) : 44100.f,44.f,44100.f))*.01);
   const float bbd_a=clamp(1.f-expf(-2.f*kPi*9000.f/sr),.00001f,.99f);
 
-  for (uint32_t i = 0; i < nframes; ++i) {
-    for (uint32_t k = 1; k < kParamCount; ++k) {
-      const ParamDef* def = &kParamDefs[k];
-      float target = p->controls[k] ? *p->controls[k] : def->def;
-      target = clamp(target, def->min, def->max);
-      if (kDiscreteParam[k]) {
-        p->smooth[k] = clamp(static_cast<float>(nearest_int(target)), def->min, def->max);
-      } else {
-        target = quantize_2(target);
-        p->smooth[k] += (target - p->smooth[k]) * smooth_step;
-        p->smooth[k] = zap(clamp(p->smooth[k], def->min, def->max));
+  if (!nframes) return;
+  // ControlPort values are scalar for this run. Preserve the four
+  // continuous ramps and the separate double precision capture clock.
+  float targets[kParamCount] = {};
+  for (uint32_t k=1; k<kParamCount; ++k) {
+    const ParamDef& d = kParamDefs[k];
+    const float v = clamp(p->controls[k] ? *p->controls[k] : d.def, d.min, d.max);
+    if (kDiscreteParam[k])
+      p->smooth[k] = clamp(float(nearest_int(v)), d.min, d.max);
+    else targets[k] = quantize_2(v);
+  }
+  const int filter_mode = nearest_int(p->smooth[P_FILTER_MODE]);
+  const int sat_enabled = control_switch(p->smooth[P_SAT_ENABLED]);
+  const int sat_mode = nearest_int(p->smooth[P_SAT_MODE]);
+  const int tape_type = nearest_int(p->smooth[P_TAPE_TYPE]);
+  const int tape_enabled = control_switch(p->smooth[P_TAPE_ENABLED]);
+  const int noise_position = nearest_int(p->smooth[P_NOISE_POSITION]);
+  const int mov_enabled = control_switch(p->smooth[P_MOV_ENABLED]);
+  const int mov_mode = nearest_int(p->smooth[P_MOV_MODE]);
+  const int chorus_enabled = control_switch(p->smooth[P_CHORUS_ENABLED]);
+  const int chorus_mode = nearest_int(p->smooth[P_CHORUS_MODE]);
+  const int t_idx = tape_type < 0 ? 0 : (tape_type > 3 ? 3 : tape_type);
+  TapePreset tp = kTapePresets[t_idx];
+  if (!tape_enabled) {
+    tp.bias = 0.0f;
+    tp.pre_alpha = 0.80f;
+    tp.hf_fc = 9000.0f;
+    tp.hf_gain_db = 0.0f;
+    tp.drive_mul = 1.0f;
+  }
+  const float shelf = clamp(1.f-expf(-2.f*kPi*tp.hf_fc/sr), .00001f, .99f);
+  SatSettings settings = {};
+  float last_amount = -1.f;
+  auto ramp = [&](unsigned k) {
+    float& v = p->smooth[k];
+    v += (targets[k]-v)*smooth_step;
+    v = zap(clamp(v,0.f,1.f));
+    return v;
+  };
+  // Split at every coefficient refresh. No read or write crosses a host
+  // block. All stages keep R1's sample order and independent state.
+  for (uint32_t base=0; base<nframes;) {
+    uint32_t count = nframes-base;
+    if (count>kBatch) count=kBatch;
+    const uint32_t until_refresh = 32u - (p->filter_tick % 32u);
+    if (count>until_refresh) count=until_refresh;
+    float frames[2*kBatch], noise[kBatch];
+    double hz[kBatch];
+    for (uint32_t j=0; j<count; ++j) {
+      const uint32_t i=base+j;
+      const float noise_level=noise[j]=ramp(P_NOISE_LEVEL);
+      p->clock_hz+=(target_hz-p->clock_hz)*smooth_step;
+      if (fabs(target_hz-p->clock_hz)<.005) p->clock_hz=target_hz;
+      hz[j]=p->clock_hz;
+      if (p->filter_tick++ % 32u == 0) update_resampler(p,(float)p->clock_hz);
+      float x_l = finite_or(p->in_l[i], 0.0f);
+      float x_r = finite_or(p->in_r[i], 0.0f);
+      // Stage 1: noise pre.
+      if (noise_position == NOISE_PRE && noise_level > 1.0e-6f) {
+        p->noise_env_phase = wrap_phase01(p->noise_env_phase + 0.07f / sr);
+        const float env = 1.0f + 0.05f * sinf(kTwoPi * p->noise_env_phase);
+        x_l += pink_tick(p->pink_l, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
+        x_r += pink_tick(p->pink_r, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
       }
+      frames[2*j]=x_l;
+      frames[2*j+1]=x_r;
     }
-
-    // Settle within half a control quantum. Never restart phase on automation.
-    p->clock_hz+=(target_hz-p->clock_hz)*smooth_step;
-    if (fabs(target_hz-p->clock_hz)<.005) p->clock_hz=target_hz;
-    if (p->filter_tick++ % 32u == 0) update_resampler(p,(float)p->clock_hz);
-
-    const int filter_mode = nearest_int(p->smooth[P_FILTER_MODE]);
-    const int sat_enabled = control_switch(p->smooth[P_SAT_ENABLED]);
-    const float sat_amount = clamp(p->smooth[P_SAT_AMOUNT], 0.0f, 1.0f);
-    const int sat_mode = nearest_int(p->smooth[P_SAT_MODE]);
-    const int tape_type = nearest_int(p->smooth[P_TAPE_TYPE]);
-    const int tape_enabled = control_switch(p->smooth[P_TAPE_ENABLED]);
-    const float noise_level = clamp(p->smooth[P_NOISE_LEVEL], 0.0f, 1.0f);
-    const int noise_position = nearest_int(p->smooth[P_NOISE_POSITION]);
-    const int mov_enabled = control_switch(p->smooth[P_MOV_ENABLED]);
-    const float mov_amount = clamp(p->smooth[P_MOV_AMOUNT], 0.0f, 1.0f);
-    const int mov_mode = nearest_int(p->smooth[P_MOV_MODE]);
-    const int chorus_enabled = control_switch(p->smooth[P_CHORUS_ENABLED]);
-    const float chorus_amount = clamp(p->smooth[P_CHORUS_AMOUNT], 0.0f, 1.0f);
-    const int chorus_mode = nearest_int(p->smooth[P_CHORUS_MODE]);
-
-    float x_l = finite_or(p->in_l[i], 0.0f);
-    float x_r = finite_or(p->in_r[i], 0.0f);
-
-    // Stage 1: noise pre.
-    if (noise_position == NOISE_PRE && noise_level > 1.0e-6f) {
-      p->noise_env_phase = wrap_phase01(p->noise_env_phase + 0.07f / sr);
-      const float env = 1.0f + 0.05f * sinf(kTwoPi * p->noise_env_phase);
-      x_l += pink_tick(p->pink_l, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
-      x_r += pink_tick(p->pink_r, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
-    }
-
-    // Stage 2: resampler core.
-    float rs_l = x_l;
-    float rs_r = x_r;
-    if (filter_mode == FILTER_PRE || filter_mode == FILTER_BOTH) {
-      rs_l = fir_tick(p->aa_state_l, &p->aa_pos_l, p->aa_coeff, kFirLen, rs_l);
-      rs_r = fir_tick(p->aa_state_r, &p->aa_pos_r, p->aa_coeff, kFirLen, rs_r);
-    }
-
-    // Phase is measured in Hz, so integer rates accumulate exactly.
-    // Interpolate at the crossing, then hold until the next sample.
-    if (!p->primed) {
-      p->held_l=rs_l;
-      p->held_r=rs_r;
-      p->primed=true;
-    } else {
-      p->phase+=p->clock_hz;
-      if (p->phase>=sr) {
-        p->phase-=sr;
-        const float back=(float)(p->phase/p->clock_hz);
-        p->held_l=rs_l+back*(p->previous_l-rs_l);
-        p->held_r=rs_r+back*(p->previous_r-rs_r);
-      }
-    }
-    p->previous_l=rs_l;
-    p->previous_r=rs_r;
-
-    rs_l = p->held_l;
-    rs_r = p->held_r;
-
-    if (filter_mode == FILTER_POST || filter_mode == FILTER_BOTH) {
-      rs_l = fir_tick(p->rec_state_l, &p->rec_pos_l, p->aa_coeff, kFirLen, rs_l);
-      rs_r = fir_tick(p->rec_state_r, &p->rec_pos_r, p->aa_coeff, kFirLen, rs_r);
-    }
-
-    x_l = rs_l;
-    x_r = rs_r;
-
-    // Stage 3: noise post.
-    if (noise_position == NOISE_POST && noise_level > 1.0e-6f) {
-      p->noise_env_phase = wrap_phase01(p->noise_env_phase + 0.07f / sr);
-      const float env = 1.0f + 0.05f * sinf(kTwoPi * p->noise_env_phase);
-      x_l += pink_tick(p->pink_l, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
-      x_r += pink_tick(p->pink_r, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
-    }
-
-    // Stage 4: saturation with tape presets.
-    const int t_idx = tape_type < 0 ? 0 : (tape_type > 3 ? 3 : tape_type);
-    TapePreset tp = kTapePresets[t_idx];
-    if (!tape_enabled) {
-      tp.bias = 0.0f;
-      tp.pre_alpha = 0.80f;
-      tp.hf_fc = 9000.0f;
-      tp.hf_gain_db = 0.0f;
-      tp.drive_mul = 1.0f;
-    }
-    if (sat_enabled) {
-      if (sat_mode == SAT_DRIVE) {
-        x_l = saturate_drive(x_l, sat_amount, &tp, &p->sat_pre_l, &p->sat_deemph_l, sr);
-        x_r = saturate_drive(x_r, sat_amount, &tp, &p->sat_pre_r, &p->sat_deemph_r, sr);
+    if (filter_mode == FILTER_PRE || filter_mode == FILTER_BOTH)
+      fir_batch(p->aa, p->aa_coeff, frames, count);
+    for (uint32_t j=0; j<count; ++j) {
+      float rs_l=frames[2*j], rs_r=frames[2*j+1];
+      // Phase is measured in Hz, so integer rates accumulate exactly.
+      // Interpolate at the crossing, then hold until the next sample.
+      if (!p->primed) {
+        p->held_l=rs_l;
+        p->held_r=rs_r;
+        p->primed=true;
       } else {
-        x_l = saturate_tube(x_l, sat_amount, &tp, &p->sat_pre_l, &p->sat_deemph_l, sr);
-        x_r = saturate_tube(x_r, sat_amount, &tp, &p->sat_pre_r, &p->sat_deemph_r, sr);
+        p->phase+=hz[j];
+        if (p->phase>=sr) {
+          p->phase-=sr;
+          const float back=(float)(p->phase/hz[j]);
+          p->held_l=rs_l+back*(p->previous_l-rs_l);
+          p->held_r=rs_r+back*(p->previous_r-rs_r);
+        }
       }
+      p->previous_l=rs_l;
+      p->previous_r=rs_r;
+      frames[2*j]=p->held_l;
+      frames[2*j+1]=p->held_r;
     }
+    if (filter_mode == FILTER_POST || filter_mode == FILTER_BOTH)
+      fir_batch(p->rec, p->aa_coeff, frames, count);
+    for (uint32_t j=0; j<count; ++j) {
+      const uint32_t i=base+j;
+      float x_l=frames[2*j], x_r=frames[2*j+1];
+      const float noise_level=noise[j];
+      const float sat_amount = ramp(P_SAT_AMOUNT);
+      const float mov_amount = ramp(P_MOV_AMOUNT);
+      const float chorus_amount = ramp(P_CHORUS_AMOUNT);
+      // Stage 3: noise post.
+      if (noise_position == NOISE_POST && noise_level > 1.0e-6f) {
+        p->noise_env_phase = wrap_phase01(p->noise_env_phase + 0.07f / sr);
+        const float env = 1.0f + 0.05f * sinf(kTwoPi * p->noise_env_phase);
+        x_l += pink_tick(p->pink_l, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
+        x_r += pink_tick(p->pink_r, rand_bi(&p->rng_noise)) * noise_level * env * 0.18f;
+      }
 
-    // Stage 5: movement (buffer always runs for click-free re-enable).
-    p->mov_buf_l[p->mov_write] = x_l;
-    p->mov_buf_r[p->mov_write] = x_r;
-    float mov_mod = 0.0f;
-    if (mov_enabled) {
-      if (mov_mode == MOV_WOW_FLUTTER) {
-        const float wow_rate = 0.55f + mov_amount * 1.0f;
-        const float flutter_rate = 6.0f + mov_amount * 8.0f;
-        p->wow_phase = wrap_phase01(p->wow_phase + wow_rate / sr);
-        p->flutter_phase = wrap_phase01(p->flutter_phase + flutter_rate / sr);
-        mov_mod = sinf(kTwoPi * p->wow_phase) * 0.78f + sinf(kTwoPi * p->flutter_phase) * 0.22f;
+      // Stage 4: saturation with tape presets.
+      if (sat_enabled) {
+        // Both channels use identical gain and bias for a given ramp value.
+        if (sat_amount != last_amount) {
+          last_amount = sat_amount;
+          settings.shelf = shelf;
+          if (sat_mode == SAT_DRIVE) {
+            settings.drive = 1.f + sat_amount * 10.f * tp.drive_mul;
+            settings.gain = db_to_gain(tp.hf_gain_db * (0.8f + 0.2f * sat_amount));
+          } else {
+            settings.drive = 1.f + sat_amount * 8.f * tp.drive_mul;
+            settings.bias = tp.bias * (0.4f + sat_amount * 0.6f);
+            settings.offset = tanhf(settings.bias * settings.drive);
+            settings.norm = finite_or(tanhf(settings.drive),1.f);
+            settings.gain = db_to_gain(tp.hf_gain_db * (0.6f + 0.4f * sat_amount));
+          }
+        }
+        if (sat_mode == SAT_DRIVE) {
+          x_l = saturate_drive(x_l, settings, &tp, &p->sat_pre_l, &p->sat_deemph_l);
+          x_r = saturate_drive(x_r, settings, &tp, &p->sat_pre_r, &p->sat_deemph_r);
+        } else {
+          x_l = saturate_tube(x_l, settings, &tp, &p->sat_pre_l, &p->sat_deemph_l);
+          x_r = saturate_tube(x_r, settings, &tp, &p->sat_pre_r, &p->sat_deemph_r);
+        }
+      }
+
+      // Stage 5: movement (buffer always runs for click-free re-enable).
+      p->mov_buf_l[p->mov_write] = x_l;
+      p->mov_buf_r[p->mov_write] = x_r;
+      float mov_mod = 0.0f;
+      if (mov_enabled) {
+        if (mov_mode == MOV_WOW_FLUTTER) {
+          const float wow_rate = 0.55f + mov_amount * 1.0f;
+          const float flutter_rate = 6.0f + mov_amount * 8.0f;
+          p->wow_phase = wrap_phase01(p->wow_phase + wow_rate / sr);
+          p->flutter_phase = wrap_phase01(p->flutter_phase + flutter_rate / sr);
+          mov_mod = sinf(kTwoPi * p->wow_phase) * 0.78f + sinf(kTwoPi * p->flutter_phase) * 0.22f;
+        } else {
+          p->rand_lp_state += (rand_bi(&p->rng_mov) - p->rand_lp_state) * p->rand_lp_alpha;
+          mov_mod = p->rand_lp_state;
+        }
       } else {
+        // Keep modulators alive during bypass.
+        p->wow_phase = wrap_phase01(p->wow_phase + 0.8f / sr);
+        p->flutter_phase = wrap_phase01(p->flutter_phase + 10.0f / sr);
         p->rand_lp_state += (rand_bi(&p->rng_mov) - p->rand_lp_state) * p->rand_lp_alpha;
-        mov_mod = p->rand_lp_state;
       }
-    } else {
-      // Keep modulators alive during bypass.
-      p->wow_phase = wrap_phase01(p->wow_phase + 0.8f / sr);
-      p->flutter_phase = wrap_phase01(p->flutter_phase + 10.0f / sr);
-      p->rand_lp_state += (rand_bi(&p->rng_mov) - p->rand_lp_state) * p->rand_lp_alpha;
+
+      const float base_d = 0.005f * sr;
+      const float depth_d = mov_amount * 0.0045f * sr;
+      const float d_l = clamp(base_d + mov_mod * depth_d, 1.0f, static_cast<float>(kMovBufSize - 3u));
+      const float d_r = clamp(base_d + mov_mod * 1.03f * depth_d, 1.0f, static_cast<float>(kMovBufSize - 3u));
+      if (mov_enabled) {
+        x_l = read_hermite(p->mov_buf_l, kMovBufMask, p->mov_write, d_l);
+        x_r = read_hermite(p->mov_buf_r, kMovBufMask, p->mov_write, d_r);
+      }
+      p->mov_write = (p->mov_write + 1u) & kMovBufMask;
+
+      // Stage 6: chorus (buffer always runs for click-free re-enable).
+      p->chorus_buf_l[p->chorus_write] = x_l;
+      p->chorus_buf_r[p->chorus_write] = x_r;
+
+      const float rate = (chorus_mode == CHORUS_FAST) ? 0.82f : 0.50f;
+      const float target_depth=chorus_mode==CHORUS_FAST ? .007f : .005f;
+      p->chorus_depth+=(target_depth-p->chorus_depth)*smooth_step;
+      const float depth=p->chorus_depth*sr;
+      p->chorus_phase+=(double)rate/sr;
+      if (p->chorus_phase>=1.) p->chorus_phase-=1.;
+      const float lfo_l=sinf(kTwoPi*(float)p->chorus_phase);
+      const float lfo_r=cosf(kTwoPi*(float)p->chorus_phase);
+      // Leave at least two source samples for the cubic reader even at low rates.
+      const float ch_base=fmaxf(.008f*sr,.007f*sr+2.f);
+      const float ch_d_l=ch_base+depth*lfo_l;
+      const float ch_d_r=ch_base+depth*lfo_r;
+      float wet_l = read_hermite(p->chorus_buf_l, kChorusBufMask, p->chorus_write, ch_d_l);
+      float wet_r = read_hermite(p->chorus_buf_r, kChorusBufMask, p->chorus_write, ch_d_r);
+      p->chorus_write = (p->chorus_write + 1u) & kChorusBufMask;
+
+      p->bbd_lp_l += (wet_l - p->bbd_lp_l) * bbd_a;
+      p->bbd_lp_r += (wet_r - p->bbd_lp_r) * bbd_a;
+      wet_l = p->bbd_lp_l;
+      wet_r = p->bbd_lp_r;
+
+      const float mix=chorus_enabled ? chorus_amount*.60f : 0.f;
+      p->chorus_mix+=(mix-p->chorus_mix)*smooth_step;
+      if (fabsf(mix-p->chorus_mix)<1.e-6f) p->chorus_mix=mix;
+      x_l+=p->chorus_mix*(wet_l-x_l);
+      x_r+=p->chorus_mix*(wet_r-x_r);
+
+      x_l = soft_clip(x_l);
+      x_r = soft_clip(x_r);
+      p->out_l[i] = clamp(zap(x_l), -1.0f, 1.0f);
+      p->out_r[i] = clamp(zap(x_r), -1.0f, 1.0f);
     }
-
-    const float base_d = 0.005f * sr;
-    const float depth_d = mov_amount * 0.0045f * sr;
-    const float d_l = clamp(base_d + mov_mod * depth_d, 1.0f, static_cast<float>(kMovBufSize - 3u));
-    const float d_r = clamp(base_d + mov_mod * 1.03f * depth_d, 1.0f, static_cast<float>(kMovBufSize - 3u));
-    if (mov_enabled) {
-      x_l = read_hermite(p->mov_buf_l, kMovBufMask, p->mov_write, d_l);
-      x_r = read_hermite(p->mov_buf_r, kMovBufMask, p->mov_write, d_r);
-    }
-    p->mov_write = (p->mov_write + 1u) & kMovBufMask;
-
-    // Stage 6: chorus (buffer always runs for click-free re-enable).
-    p->chorus_buf_l[p->chorus_write] = x_l;
-    p->chorus_buf_r[p->chorus_write] = x_r;
-
-    const float rate = (chorus_mode == CHORUS_FAST) ? 0.82f : 0.50f;
-    const float target_depth=chorus_mode==CHORUS_FAST ? .007f : .005f;
-    p->chorus_depth+=(target_depth-p->chorus_depth)*smooth_step;
-    const float depth=p->chorus_depth*sr;
-    p->chorus_phase+=(double)rate/sr;
-    if (p->chorus_phase>=1.) p->chorus_phase-=1.;
-    const float lfo_l=sinf(kTwoPi*(float)p->chorus_phase);
-    const float lfo_r=cosf(kTwoPi*(float)p->chorus_phase);
-    // Leave at least two source samples for the cubic reader even at low rates.
-    const float ch_base=fmaxf(.008f*sr,.007f*sr+2.f);
-    const float ch_d_l=ch_base+depth*lfo_l;
-    const float ch_d_r=ch_base+depth*lfo_r;
-    float wet_l = read_hermite(p->chorus_buf_l, kChorusBufMask, p->chorus_write, ch_d_l);
-    float wet_r = read_hermite(p->chorus_buf_r, kChorusBufMask, p->chorus_write, ch_d_r);
-    p->chorus_write = (p->chorus_write + 1u) & kChorusBufMask;
-
-    p->bbd_lp_l += (wet_l - p->bbd_lp_l) * bbd_a;
-    p->bbd_lp_r += (wet_r - p->bbd_lp_r) * bbd_a;
-    wet_l = p->bbd_lp_l;
-    wet_r = p->bbd_lp_r;
-
-    const float mix=chorus_enabled ? chorus_amount*.60f : 0.f;
-    p->chorus_mix+=(mix-p->chorus_mix)*smooth_step;
-    if (fabsf(mix-p->chorus_mix)<1.e-6f) p->chorus_mix=mix;
-    x_l+=p->chorus_mix*(wet_l-x_l);
-    x_r+=p->chorus_mix*(wet_r-x_r);
-
-    x_l = soft_clip(x_l);
-    x_r = soft_clip(x_r);
-    p->out_l[i] = clamp(zap(x_l), -1.0f, 1.0f);
-    p->out_r[i] = clamp(zap(x_r), -1.0f, 1.0f);
+    base+=count;
   }
 }
 
