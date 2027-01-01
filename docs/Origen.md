@@ -1,35 +1,35 @@
-# Origen · R1 para S2400
+# Origen · R1 for S2400
 
-Reducción de frecuencia de muestreo con reloj fraccionario e interpolación en el instante de captura.
+Sample rate reduction uses a fractional clock and interpolates the signal at each capture point.
 
-[Compilación e instalación](../README.md) · [Mediciones R1](Origen-resultados.txt)
+[Build and installation](../README.md) · [Measurements R1](Origen-resultados.txt)
 
-## Prueba de escucha
+## Listening test
 
-1. Desactiva SatOn, MovOn y ChoOn y pon Noise a cero. Prueba Rate con 44100, 32000 y 12000 Hz sobre una caja con platos o una voz con eses. La tasa indicada es la de captura interna. La salida sigue a la frecuencia de la tarjeta.
-2. Con Rate a 12000, compara FMode en PRE (0), POST (1) y BOTH (2). PRE filtra antes de capturar. POST deja entrar los agudos y filtra tras la retención, por lo que oirás más frecuencias reflejadas. BOTH aplica los dos filtros.
-3. Barre Rate alrededor de 32000. El cambio debe ser continuo. A tasas muy bajas se conserva la retención digital. El filtro de 64 coeficientes tiene una transición finita y no elimina todas las imágenes.
-4. Vuelve a 44100 y activa ChoOn. Prueba ChoAmt a 0,5 y 1 con una nota sostenida. Compara ChoMod Slow (0) y Fast (1) en estéreo y en mono. Activa y desactiva ChoOn para escuchar la transición.
+1. Switch off SatOn, MovOn and ChoOn. Set Noise to zero. Try Rate at 44100, 32000 and 12000 Hz on a snare with cymbals or a sibilant vocal. Rate sets the internal capture frequency. Output remains at the card’s sample rate.
+2. At 12000 Hz, compare FMode settings PRE (0), POST (1) and BOTH (2). PRE filters before capture. POST lets highs through and filters after the hold stage, making aliasing more audible. BOTH runs both filters.
+3. Sweep Rate around 32000. Listen for a smooth change. Very low rates retain the digital hold effect. The 64-tap filter has a finite transition band and leaves some images.
+4. Return to 44100 and enable ChoOn. Try ChoAmt at 0.5 and 1 on a sustained note. Compare ChoMod Slow (0) and Fast (1) in stereo and mono. Toggle ChoOn to hear the transition.
 
-## Mandos
+## Panel
 
-| Página | A | B | C | D |
+| Page | A | B | C | D |
 |---|---|---|---|---|
 | 1 | Rate | FMode | SatOn | SatAmt |
 | 2 | SatMod | Tape | TapeOn | Noise |
 | 3 | NPos | MovOn | MovAmt | MovMod |
 | 4 | ChoOn | ChoAmt | ChoMod | — |
 
-## Diseño y pruebas
+## Design and verification
 
-Los 15 mandos, sus índices y los TTL se conservan. Un reloj fraccionario interpola la señal en el instante de captura y mantiene el valor hasta la muestra siguiente. Los dos filtros comparten coeficientes, con historiales independientes. Se preparan 257 respuestas Kaiser al crear la instancia y se interpolan durante los cambios de Rate. El chorus conserva su reloj y sus búferes con el efecto desactivado. El centro pasa a 8 ms con excursiones de 5 y 7 ms y transición suavizada.
+The 15 controls, indices and TTL files are unchanged. A fractional clock interpolates each capture and holds it until the next sample. Both filters share coefficients with independent histories. The plugin prepares 257 Kaiser responses at instantiation and interpolates between them as Rate changes. The chorus keeps its clock and buffers running when disabled. Delay now centres on 8 ms with 5 and 7 ms excursions and smoothed transitions.
 
-Se obtuvieron dos binarios ARM64 idénticos. En QEMU a 48 kHz con PRE y entrada pseudoaleatoria se contaron los cambios de muestra en un segundo estabilizado. Coincidieron con 44, 12000, 31999, 32000, 32001 y 44100 Hz. Se comprobó también el cambio de 44100 a 12000 y el caso de 44100 con anfitrión a 44,1 kHz. El barrido completo produjo audio finito. A 48 kHz el procesado en el mismo búfer coincidió con el separado.
+Two ARM64 builds were identical. In QEMU at 48 kHz with PRE and pseudorandom input, sample changes over one settled second matched 44, 12000, 31999, 32000, 32001 and 44100 Hz. Checks included switching from 44100 to 12000 and running at 44100 with a 44.1 kHz host. The full sweep produced finite audio. In-place processing matched separate buffers at 48 kHz.
 
-Para una senoide de 9 kHz de amplitud 0,1 con Rate a 12 kHz, la componente reflejada de 3 kHz midió −114,33 dBFS en PRE, −26,88 en POST y −120,35 en BOTH. Es una medición de esa componente concreta.
+For a 9 kHz sine at amplitude 0.1 with Rate at 12 kHz, the 3 kHz alias measured −114.33 dBFS in PRE, −26.88 in POST and −120.35 in BOTH. This measures only that component.
 
-En Fast a máxima mezcla se compararon dos copias instrumentadas con cuatro tonos y ventanas de 20 ms. A 48 kHz las peores pérdidas de potencia mono respecto a la media estéreo fueron 3,34 dB en cuadratura y 4,36 dB con modulación opuesta. A 44,1 kHz fueron 3,36 y 4,37 dB. Se eligió cuadratura por el mejor mínimo. En ambas variantes se registraron cero lecturas en los límites y una variación máxima del retardo izquierdo de 0,03623 muestras por muestra. También se verificaron fallo de reserva, liberación y reintento.
+Two instrumented Fast variants at maximum mix used four tones and 20 ms windows. Worst mono power loss relative to mean stereo power at 48 kHz was 3.34 dB in quadrature and 4.36 dB with opposite modulation. At 44.1 kHz the figures were 3.36 and 4.37 dB. Quadrature gave the better worst case. Neither variant hit the read limits. Maximum left delay change was 0.03623 samples per sample. Checks covered allocation failure, cleanup and retry.
 
-Los registros de [el registro de medidas](Origen-resultados.txt) incluyen las mediciones del plugin y las comprobaciones instrumentadas aparte. Falta validar en la tarjeta la escucha, el panel y el consumo de CPU. No se ha calibrado el chorus con un Juno físico.
+The [measurement log](Origen-resultados.txt) includes plugin measurements and separate instrumented checks. Sound, panel layout and CPU use still need checking on the S2400. The chorus has yet to be calibrated against a physical Juno.
 
-Código base [TTplugs/Origen](https://github.com/TTplugs/Origen/tree/a71d8f2e25efbde2ac1380a846750981cec63e81).
+Base revision [TTplugs/Origen](https://github.com/TTplugs/Origen/tree/a71d8f2e25efbde2ac1380a846750981cec63e81).
